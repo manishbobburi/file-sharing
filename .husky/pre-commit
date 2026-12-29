@@ -1,0 +1,7 @@
+if git diff --cached --name-only --diff-filter=ACM | grep -q '^server/'; then
+  npm --prefix server run lint
+fi
+
+if git diff --cached --name-only --diff-filter=ACM | grep -q '^client/'; then
+  npm --prefix client run lint
+fi

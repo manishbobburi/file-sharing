@@ -1,0 +1,14 @@
+{
+  "name": "file-sharing",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently -n server,client -c white,gray \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "prepare": "husky",
+    "lint": "npm --prefix server run lint && npm --prefix client run lint"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0",
+    "husky": "^9.1.7"
+  }
+}

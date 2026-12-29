@@ -1,0 +1,648 @@
+================================================================================
+PROJECT SPEC: FILE STORAGE & SHARING APP (SWE INTERN FIRST-ROUND ASSESSMENT)
+Version 2 (direct-to-R2 uploads via presigned URLs, REST + naming conventions)
+================================================================================
+
+NOTE TO THE AI ASSISTANT READING THIS
+-------------------------------------
+I am building this as a take-home assessment for a software engineering intern
+role. Keep everything SIMPLE and readable. Do NOT over-engineer. No microservices,
+no queues, no Redis, no cron jobs, no websockets. Clean separation of concerns,
+correct security basics, and code I can fully explain in an interview matter more
+than extra features.
+
+When I ask for code, give it file by file, following the folder structure and
+naming conventions below. Explain design choices briefly so I can defend them in
+an interview.
+
+
+--------------------------------------------------------------------------------
+1. TECH STACK
+--------------------------------------------------------------------------------
+Frontend : React + TypeScript (Vite), shadcn/ui (Tailwind), React Router,
+           Axios, TanStack Query (optional but recommended), react-hook-form + zod
+Backend  : Node.js + Express + TypeScript
+Database : MongoDB (Mongoose ODM)
+Storage  : Cloudflare R2 (S3-compatible; use @aws-sdk/client-s3 and
+           @aws-sdk/s3-request-presigner)
+Auth     : JWT access token + refresh token (httpOnly cookie)
+Validation: zod (request validation on the backend too)
+Hosting  : Frontend on Vercel (vercel.json present), backend on Render/Railway
+           (anything simple)
+
+
+--------------------------------------------------------------------------------
+2. FEATURE LIST
+--------------------------------------------------------------------------------
+AUTH
+  - Sign up (name, email, password)
+  - Login / logout
+  - Access token (short-lived) + refresh token (long-lived, httpOnly cookie)
+  - Refresh token rotation (old one invalidated when a new one is issued)
+
+FILES
+  - Upload one or multiple files (images, PDFs, etc.) DIRECTLY from the browser
+    to Cloudflare R2 using presigned URLs (the file bytes never pass through
+    our Express server)
+  - Max 20 MB per file, enforced on the SERVER (at presign time AND verified
+    again after upload). Frontend check is only for UX.
+  - File type validation using an allow-list (extension + MIME, plus magic
+    bytes check after upload)
+  - Storage quota per user: 100 MB total, enforced on the server
+  - List my files (name, size, type, uploaded date), with pagination
+  - Delete a file (removes R2 object, DB record, its share links, and
+    decrements user's used storage)
+  - Image preview / inline PDF view (in the dashboard and on the shared page)
+  - Download file
+
+SHARING
+  - Create a share link for a file with: a specific expiry duration
+    (e.g. 1 hour, 1 day, 7 days, 30 days) OR "never expires"
+  - Link = random unguessable token, public URL: <FRONTEND_URL>/s/<token>
+  - Public page (no login needed) shows file name, size, preview (if image/pdf)
+    and a Download button
+  - List all active/expired/revoked share links for a file
+  - Revoke a share link early
+  - Download count per link (incremented on DOWNLOAD only, not on preview)
+  - Expiry is checked at access time (no cron job needed)
+
+OUT OF SCOPE (do not build)
+  - Folders, file renaming, email verification, password reset, OAuth,
+    password-protected links, file versioning, teams/permissions, virus scanning,
+    chunked/multipart/resumable uploads
+
+
+--------------------------------------------------------------------------------
+3. DATABASE SCHEMAS (MongoDB / Mongoose)
+--------------------------------------------------------------------------------
+All collections have timestamps: true  (createdAt, updatedAt).
+
+3.1 User
+  _id                 ObjectId
+  name                String, required, trimmed, 2-50 chars
+  email               String, required, UNIQUE, lowercase, trimmed
+  passwordHash        String, required (bcrypt, cost 12). Use select: false so
+                      it is never returned by default.
+  storageUsedBytes    Number, default 0 (only counts files with status "ready";
+                      updated atomically with $inc)
+  createdAt, updatedAt
+
+  Indexes: { email: 1 } unique
+
+3.2 RefreshToken
+  _id                 ObjectId
+  userId              ObjectId, ref User, required
+  tokenHash           String, required (store a SHA-256 hash of the token, never
+                      the raw token)
+  expiresAt           Date, required
+  revokedAt           Date, default null
+  userAgent           String (optional)
+  ipAddress           String (optional)
+  createdAt, updatedAt
+
+  Indexes:
+    { userId: 1 }
+    { tokenHash: 1 } unique
+    { expiresAt: 1 } with expireAfterSeconds: 0  (TTL index, Mongo auto-cleans
+                                                  expired tokens)
+
+3.3 File
+  _id                 ObjectId
+  ownerId             ObjectId, ref User, required
+  originalName        String, required (what the user uploaded, display only;
+                      sanitize it)
+  storageKey          String, required, UNIQUE (R2 object key, e.g.
+                      "users/<userId>/<uuid>.<ext>"; generated by the SERVER,
+                      NEVER built from the original name)
+  mimeType            String, required
+  extension           String, required (lowercase, no dot)
+  sizeBytes           Number, required (declared size at creation; overwritten
+                      with the ACTUAL size from R2 when upload is completed;
+                      max 20 * 1024 * 1024)
+  status              String enum: "pending" | "ready", default "pending"
+                      pending = presigned URL issued, upload not yet verified
+                      ready   = object exists in R2 and passed verification
+  createdAt, updatedAt
+
+  Indexes:
+    { ownerId: 1, status: 1, createdAt: -1 }
+    { storageKey: 1 } unique
+    { createdAt: 1 } TTL index, expireAfterSeconds: 3600, with
+                     partialFilterExpression { status: "pending" }
+                     (auto-removes abandoned pending records after 1 hour;
+                     does not touch R2, see limitations)
+
+  Rule: only status "ready" files are ever listed, shared, previewed,
+  downloaded or counted toward quota.
+
+3.4 ShareLink
+  _id                 ObjectId
+  fileId              ObjectId, ref File, required
+  ownerId             ObjectId, ref User, required (denormalized for fast
+                      ownership checks)
+  token               String, required, UNIQUE (random, 32+ chars, generated
+                      with crypto.randomBytes(24).toString("hex"))
+  expiresAt           Date | null (null = never expires)
+  revokedAt           Date | null (set when owner revokes the link; kept as a
+                      soft revoke so download count history is preserved)
+  downloadCount       Number, default 0
+  lastAccessedAt      Date | null (optional)
+  createdAt, updatedAt
+
+  Indexes:
+    { token: 1 } unique
+    { fileId: 1, createdAt: -1 }
+    { ownerId: 1 }
+
+  Link status is DERIVED, not stored:
+    revoked  -> revokedAt != null
+    expired  -> expiresAt != null AND expiresAt < now
+    active   -> otherwise
+
+RELATIONSHIPS
+  User 1 --- N File
+  File 1 --- N ShareLink
+  User 1 --- N RefreshToken
+
+DELETE CASCADE (done in service layer, not by Mongo)
+  Delete file -> delete R2 object -> delete its ShareLinks -> delete File doc
+              -> $inc user.storageUsedBytes by -sizeBytes
+  Order: delete the R2 object first; if that fails, do not remove the DB record.
+
+
+--------------------------------------------------------------------------------
+4. REST API CONVENTIONS (follow these everywhere)
+--------------------------------------------------------------------------------
+BASE PATH & VERSIONING
+  - All routes are under /api/v1
+
+URLS
+  - Resource names are PLURAL NOUNS in kebab-case: /files, /share-links, /users
+  - No verbs in URLs. The HTTP method is the verb.
+    (Only exceptions: auth actions like /auth/login, and "complete" for
+    finishing an upload.)
+  - Max one level of nesting: /files/:fileId/share-links
+    Once a resource has a unique id, address it flat: /share-links/:linkId
+  - Path params are camelCase and descriptive (:fileId, :linkId, :token)
+
+HTTP METHODS
+  GET     read, safe, no side effects
+  POST    create a resource, or run a non-idempotent action
+  PATCH   partial update
+  PUT     full replace (not needed in this project)
+  DELETE  remove a resource (idempotent)
+
+STATUS CODES
+  200 OK                  successful GET / PATCH / action
+  201 Created             successful POST that creates a resource
+  204 No Content          successful DELETE
+  400 Bad Request         validation failed (zod), bad file type, etc.
+  401 Unauthorized        missing/invalid/expired access token, bad login
+  403 Forbidden           authenticated but not allowed (rare here, see below)
+  404 Not Found           resource missing OR not owned by the caller
+  409 Conflict            e.g. email already registered
+  410 Gone                share link expired or revoked
+  413 Payload Too Large   file over 20 MB or user over 100 MB quota
+  429 Too Many Requests   rate limit hit
+  500 Internal Server Error  unexpected (never leak details in production)
+
+REQUEST / RESPONSE FORMAT
+  - JSON only, field names camelCase
+  - Dates in ISO 8601 UTC strings; ids as strings
+  - Success:  { "success": true,  "data": <object | array> }
+  - Error:    { "success": false, "message": "Human readable text",
+                "code": "MACHINE_CODE", "errors": [ ...field errors, optional ] }
+  - Lists are paginated with query params ?page=1&limit=20 (default 20, max 50)
+    and return:
+    { "success": true,
+      "data": { "items": [...], "page": 1, "limit": 20, "total": 57,
+                "totalPages": 3 } }
+  - Auth: Authorization: Bearer <accessToken> header. Refresh token only travels
+    in the httpOnly cookie.
+  - Never expose: passwordHash, storageKey, tokenHash, other users' data
+
+SIDE-EFFECT RULE
+  - Anything that changes state (even a counter) is POST, not GET.
+    That is why requesting a download URL from a public link is a POST.
+
+CODE NAMING CONVENTIONS (backend)
+  File name pattern:  <resourceName>.<layer>.ts
+  - resourceName is camelCase: user, auth, file, shareLink, refreshToken
+  - layer is the singular role: model, repository, service, controller, routes,
+    validator, middleware
+  Examples:
+    models/user.model.ts            models/shareLink.model.ts
+    repositories/file.repository.ts repositories/shareLink.repository.ts
+    services/auth.service.ts        services/shareLink.service.ts
+    controllers/user.controller.ts  controllers/shareLink.controller.ts
+    routes/file.routes.ts           routes/shareLink.routes.ts
+    validators/file.validator.ts    validators/shareLink.validator.ts
+    middleware/auth.middleware.ts   middleware/error.middleware.ts
+  Inside files:
+    - Types/interfaces/classes: PascalCase (IUser, ShareLinkService, ApiError)
+    - Functions/variables: camelCase
+    - Constants: UPPER_SNAKE_CASE (MAX_FILE_SIZE_BYTES)
+    - Mongoose model names singular PascalCase ("User", "ShareLink"); the
+      collection name is auto-pluralized by Mongoose
+    - Controllers export plain handler functions wrapped in asyncHandler (or a
+      small object), services export functions/classes with business logic only
+
+CODE NAMING CONVENTIONS (frontend)
+  - Components: PascalCase.tsx (FileCard.tsx, ShareDialog.tsx)
+  - Hooks: useCamelCase.ts (useFiles.ts, useUploadFiles.ts)
+  - API modules: <feature>.api.ts (files.api.ts, share.api.ts, auth.api.ts)
+  - Feature types: <feature>.types.ts
+  - Pages: PascalCasePage.tsx
+
+
+--------------------------------------------------------------------------------
+5. API ENDPOINTS (all under /api/v1)
+--------------------------------------------------------------------------------
+AUTH
+  POST   /auth/signup                body: name, email, password        -> 201
+  POST   /auth/login                 body: email, password
+                                     -> 200 access token + user; sets refresh
+                                        cookie
+  POST   /auth/refresh               (cookie) -> 200 new access token; rotates
+                                        refresh cookie
+  POST   /auth/logout                revokes refresh token, clears cookie -> 204
+
+USERS
+  GET    /users/me                   (auth) current user + storageUsedBytes +
+                                     storageLimitBytes
+
+FILES (all require auth, owner-only)
+  POST   /files                      body: { fileName, mimeType, sizeBytes }
+                                     Validates type/size/quota, creates a
+                                     "pending" File record, returns
+                                     201 { file, upload: { url, method: "PUT",
+                                     headers, expiresInSeconds } }
+  POST   /files/:fileId/complete     Called by the browser AFTER the PUT to R2
+                                     succeeds. Server verifies the object, marks
+                                     it "ready", updates quota. -> 200 { file }
+  GET    /files                      ?page=&limit=  -> only "ready" files
+  GET    /files/:fileId/preview-url  -> 200 { url } presigned, inline, ~60s
+  GET    /files/:fileId/download-url -> 200 { url } presigned, attachment, ~60s
+  DELETE /files/:fileId              -> 204
+
+SHARE LINKS (require auth, owner-only)
+  POST   /files/:fileId/share-links  body: { expiresIn: "1h"|"1d"|"7d"|"30d"|
+                                     "never" } -> 201 { shareLink } (includes
+                                     token and full public URL)
+  GET    /files/:fileId/share-links  list links for this file, each with derived
+                                     status + downloadCount
+  DELETE /share-links/:linkId        revoke link (soft: sets revokedAt) -> 204
+
+PUBLIC (NO auth, strict rate limit)
+  GET    /public/shared/:token               -> 200 metadata only (name, size,
+                                             mimeType, expiresAt). 404 if token
+                                             unknown, 410 if expired/revoked
+  GET    /public/shared/:token/preview-url   -> 200 { url } inline presigned URL
+                                             (images/pdf only); does NOT
+                                             increment count
+  POST   /public/shared/:token/download-url  -> increments downloadCount, returns
+                                             200 { url } attachment presigned URL
+
+NOTE ON DOWNLOADS: files are never served through Express. The server generates
+a presigned R2 GET URL that expires in ~60 seconds. For inline preview use
+ResponseContentDisposition "inline"; for download use "attachment; filename=...".
+
+
+--------------------------------------------------------------------------------
+6. UPLOAD FLOW (direct browser -> R2 via presigned PUT URL)
+--------------------------------------------------------------------------------
+Three steps per file. For multiple files, run the steps per file, with at most
+3 files uploading in parallel on the client.
+
+STEP 1: REQUEST UPLOAD URL   (browser -> our API)   POST /files
+  Body: { fileName, mimeType, sizeBytes }
+  Server:
+    a. Auth + rate limit
+    b. Validate with zod: fileName non-empty (sanitize), sizeBytes integer
+       > 0 and <= 20 MB (413 if over)
+    c. Validate extension AND mimeType against the allow-list (400 if not
+       allowed)
+    d. Quota check: user.storageUsedBytes + sizeBytes <= 100 MB (413 if over)
+    e. Generate storageKey = users/<userId>/<uuidv4>.<ext>
+    f. Create File doc with status "pending"
+    g. Create a presigned PUT URL (expires in 5 minutes) with the declared
+       ContentType (and ContentLength) included in the signature, so the browser
+       must send matching headers
+    h. Return 201 { file, upload: { url, method, headers, expiresInSeconds } }
+
+STEP 2: UPLOAD   (browser -> R2 directly, no Express involved)
+  - Browser does an HTTP PUT of the raw file to upload.url with the returned
+    headers (Content-Type must match)
+  - Use axios (XHR) so onUploadProgress gives a per-file progress bar
+  - R2 bucket needs a CORS rule allowing PUT from FRONTEND_URL (see below)
+
+STEP 3: COMPLETE / VERIFY   (browser -> our API)   POST /files/:fileId/complete
+  IMPORTANT: R2 does not support S3 presigned POST policies, so we cannot rely
+  on the URL alone to cap size. We therefore VERIFY after upload. Never trust
+  the client.
+  Server:
+    a. Find File by id + ownerId + status "pending" (404 otherwise)
+    b. HeadObject on storageKey. Not found -> 400 "Upload not found".
+    c. Check actual ContentLength <= 20 MB and equals declared sizeBytes, and
+       ContentType matches the declared one
+    d. Magic-byte check: ranged GET of the first ~4 KB, run the "file-type"
+       package, make sure detected type matches the extension/allow-list
+       (plain text/csv have no magic bytes, so skip those)
+    e. If ANY check fails: delete the R2 object, delete the File doc, return 400
+    f. Atomic quota update: findOneAndUpdate on the user with condition
+       storageUsedBytes <= QUOTA - actualSize, $inc storageUsedBytes by
+       actualSize. If no match (over quota): delete the R2 object + File doc,
+       return 413. (This closes race conditions from parallel uploads.)
+    g. Set File.sizeBytes = actual size, status = "ready"; return 200 { file }
+
+CLIENT ERROR HANDLING
+  - If the PUT to R2 fails or is cancelled, the pending record is simply left to
+    expire (TTL index). Optionally call DELETE /files/:fileId, but delete must
+    also handle pending files owned by the caller.
+  - Show per-file status: queued, uploading (%), verifying, done, failed (with
+    reason)
+
+R2 BUCKET CORS (set once in the Cloudflare dashboard)
+  AllowedOrigins : [ FRONTEND_URL, http://localhost:5173 ]
+  AllowedMethods : [ "PUT", "GET" ]
+  AllowedHeaders : [ "Content-Type" ]
+  MaxAgeSeconds  : 3600
+  The bucket stays PRIVATE (no public access, no r2.dev public URL).
+
+ALLOWED TYPES (allow-list)
+  Images : jpg, jpeg, png, gif, webp
+  Docs   : pdf, txt, doc, docx, xls, xlsx, ppt, pptx, csv
+  Other  : zip
+  DO NOT allow: svg, html, js, exe, sh (XSS / malware risk)
+
+FRONTEND EXTRAS
+  - Client-side size/type check before step 1 for fast feedback
+  - Storage-used progress bar (used / 100 MB) from GET /users/me, refreshed
+    after each completed upload or delete
+
+
+--------------------------------------------------------------------------------
+7. SECURITY REQUIREMENTS (keep it reasonable, not enterprise)
+--------------------------------------------------------------------------------
+AUTH
+  - Passwords hashed with bcrypt (cost 12). Minimum 8 chars.
+  - Access token: JWT, 15 min expiry, sent in Authorization: Bearer header,
+    kept in memory on the frontend (NOT localStorage).
+  - Refresh token: random string, 7 day expiry, stored in httpOnly + Secure +
+    SameSite cookie, path restricted to /api/v1/auth. Only its hash is in the DB.
+  - Rotation: on /refresh, revoke the old token and issue a new one. If a
+    revoked token is reused, revoke all of that user's refresh tokens.
+  - Cookie note: if frontend and backend are on different sites in production,
+    use SameSite=None + Secure and CORS with credentials: true and an exact
+    origin (no wildcard). Use SameSite=Lax in local dev if same-site.
+  - Generic login error ("Invalid email or password"), never reveal which one.
+
+RATE LIMITING (express-rate-limit)
+  - Global: 100 requests / 15 min / IP
+  - Auth routes (login, signup, refresh): 10 requests / 15 min / IP
+  - Public share routes: 30 requests / 15 min / IP
+  - POST /files (presign) : 30 requests / 15 min / user
+
+UPLOAD SECURITY
+  - Presigned PUT URLs expire in 5 minutes and are scoped to ONE key, generated
+    by the server, with a fixed Content-Type
+  - Server is the source of truth: size, type, magic bytes and quota are
+    verified at /complete using what is ACTUALLY in R2
+  - Pending uploads are invisible and unusable until verified
+  - Presigned GET URLs expire in ~60 seconds
+
+OTHER
+  - helmet() for secure headers
+  - CORS restricted to FRONTEND_URL
+  - zod validation on every body/params/query
+  - express-mongo-sanitize (or equivalent) to block NoSQL injection
+  - Ownership check on EVERY file/share operation (ownerId === req.user.id);
+    return 404 (not 403) for files not owned, so IDs cannot be probed
+  - Random storage keys; original filename only stored in DB and sanitized
+  - Share tokens are random, 192 bits; never sequential
+  - R2 bucket is PRIVATE; all access via presigned URLs
+  - Secrets only in .env (never committed); provide .env.example
+  - Central error handler that never leaks stack traces in production
+
+
+--------------------------------------------------------------------------------
+8. BACKEND FOLDER STRUCTURE  (folder: server/)
+--------------------------------------------------------------------------------
+Naming pattern: <resourceName>.<layer>.ts  (see section 4)
+
+server/
+  src/
+    config/
+      env.ts                      # loads + validates env vars with zod
+      db.ts                       # mongoose connection
+      r2.ts                       # S3Client configured for Cloudflare R2
+      constants.ts                # MAX_FILE_SIZE_BYTES, STORAGE_QUOTA_BYTES,
+                                  # ALLOWED_TYPES, EXPIRY_MAP, URL_EXPIRIES
+    models/
+      user.model.ts
+      refreshToken.model.ts
+      file.model.ts
+      shareLink.model.ts
+    repositories/                 # ONLY layer that talks to Mongoose
+      user.repository.ts
+      refreshToken.repository.ts
+      file.repository.ts
+      shareLink.repository.ts
+    services/                     # business logic, no req/res objects
+      auth.service.ts
+      user.service.ts
+      file.service.ts             # create pending file, complete upload, list,
+                                  # delete
+      shareLink.service.ts
+      storage.service.ts          # R2 helpers: createUploadUrl, headObject,
+                                  # getObjectRange, deleteObject,
+                                  # createDownloadUrl / createPreviewUrl
+    controllers/                  # thin: parse req -> call service -> send res
+      auth.controller.ts
+      user.controller.ts
+      file.controller.ts
+      shareLink.controller.ts
+      public.controller.ts        # public shared-link endpoints
+    routes/
+      auth.routes.ts
+      user.routes.ts
+      file.routes.ts
+      shareLink.routes.ts
+      public.routes.ts
+      index.ts                    # mounts all routers under /api/v1
+    middleware/
+      auth.middleware.ts          # verifies access token, sets req.user
+      rateLimiter.middleware.ts   # global / auth / public / presign limiters
+      validate.middleware.ts      # zod validation wrapper
+      error.middleware.ts         # central error handler + 404 handler
+    validators/                   # zod schemas
+      auth.validator.ts
+      file.validator.ts
+      shareLink.validator.ts
+    utils/
+      apiError.ts                 # custom error class (statusCode, message, code)
+      asyncHandler.ts             # wraps async controllers
+      token.ts                    # sign/verify JWT, generate + hash refresh tokens
+      password.ts                 # bcrypt hash/compare
+      fileValidation.ts           # extension/MIME/magic-byte checks, filename
+                                  # sanitizer
+      response.ts                 # success/error/paginated response helpers
+      logger.ts                   # simple logger (console or pino)
+    types/
+      express.d.ts                # augment Request with req.user
+      index.ts
+    app.ts                        # express app setup (middleware, routes, errors)
+    server.ts                     # connects DB, starts server
+  .env
+  .env.example
+  package.json
+  tsconfig.json
+  eslint.config.js
+
+(No multer / upload middleware: the server never receives file bytes.)
+
+Layering rule: routes -> controllers -> services -> repositories -> models.
+Controllers never touch Mongoose. Services never touch req/res. Only
+storage.service.ts talks to R2.
+
+.env variables:
+  NODE_ENV, PORT, MONGO_URI, FRONTEND_URL,
+  JWT_ACCESS_SECRET, JWT_REFRESH_SECRET,
+  ACCESS_TOKEN_EXPIRES (15m), REFRESH_TOKEN_EXPIRES_DAYS (7),
+  R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME
+
+
+--------------------------------------------------------------------------------
+9. FRONTEND FOLDER STRUCTURE  (folder: client/)
+--------------------------------------------------------------------------------
+Follows my usual Vite + React + TS + shadcn layout:
+
+client/
+  src/
+    components/
+      ui/                 # shadcn components (button, input, dialog, etc.)
+      layout/             # AppLayout, Navbar, ProtectedRoute
+      common/             # Spinner, EmptyState, ConfirmDialog, FileIcon
+    config/
+      env.ts              # VITE_API_URL, etc.
+      constants.ts        # MAX_FILE_SIZE_BYTES, QUOTA, ALLOWED_TYPES,
+                          # EXPIRY_OPTIONS
+    features/
+      auth/
+        api/              # auth.api.ts (login, signup, refresh, logout)
+        components/       # LoginForm, SignupForm
+        context/          # AuthProvider (access token in memory + user state)
+        hooks/            # useAuth
+        types/            # auth.types.ts
+      files/
+        api/              # files.api.ts (createFile, putToR2, completeFile,
+                          # list, delete, previewUrl, downloadUrl)
+        components/       # FileUploader, UploadQueueItem, FileList, FileCard,
+                          # FilePreviewDialog, StorageUsageBar
+        hooks/            # useFiles, useUploadFiles (runs the 3-step flow +
+                          # progress), useDeleteFile
+        types/            # files.types.ts
+      share/
+        api/              # share.api.ts
+        components/       # ShareDialog, ShareLinkList, ExpirySelect,
+                          # CopyLinkButton
+        hooks/            # useShareLinks, useCreateShareLink, useRevokeShareLink
+        types/            # share.types.ts
+      users/
+        api/              # users.api.ts (getMe)
+        hooks/            # useMe
+    hooks/                # shared hooks (useDebounce, etc.)
+    lib/
+      axios.ts            # axios instance + interceptors (attach token, auto
+                          # refresh on 401, retry once)
+      utils.ts            # cn() helper, formatBytes, formatDate
+    pages/
+      LoginPage.tsx
+      SignupPage.tsx
+      DashboardPage.tsx   # file list, uploader, storage bar
+      SharedFilePage.tsx  # public /s/:token page (no auth)
+      NotFoundPage.tsx
+    router/
+      index.tsx           # route definitions
+      ProtectedRoute.tsx
+    types/                # global shared types (ApiResponse, Paginated, etc.)
+    index.css
+    main.tsx
+  .env
+  components.json         # shadcn config
+  eslint.config.js
+  index.html
+  package.json
+  tsconfig.json / tsconfig.app.json / tsconfig.node.json
+  vercel.json             # SPA rewrite so /s/:token works on refresh
+  vite.config.ts
+
+Routes:
+  /login, /signup        public (redirect to /dashboard if logged in)
+  /dashboard             protected
+  /s/:token              public share page
+  *                      not found
+
+Frontend auth behavior:
+  - On app load, call /auth/refresh (cookie) to restore the session silently
+  - Axios interceptor: on 401, call /auth/refresh once, retry the original
+    request, else log out
+  - Never store tokens in localStorage
+  - IMPORTANT: the PUT to the R2 presigned URL must use a SEPARATE plain axios
+    call (no auth header, no interceptors). Sending our Bearer token to R2 would
+    break the signature and leak the token.
+
+Share page UX states: loading, valid (preview + download), expired, revoked /
+not found.
+
+
+--------------------------------------------------------------------------------
+10. SUGGESTED BUILD ORDER
+--------------------------------------------------------------------------------
+  1. Backend setup: config, DB connection, error handling, app.ts
+  2. User model + auth (signup, login, refresh, logout) + /users/me + rate limiting
+  3. Frontend auth pages + AuthProvider + axios interceptor + protected routes
+  4. R2 config + bucket CORS + storage.service.ts
+  5. File model + POST /files (presign) + /complete verification + list + delete
+  6. Dashboard UI: uploader (3-step flow with progress), file list, storage bar,
+     preview dialog
+  7. Share links: create / list / revoke + public endpoints
+  8. Share dialog UI + public SharedFilePage
+  9. Polish: error states, loading states, validation messages
+ 10. README + deploy
+
+
+--------------------------------------------------------------------------------
+11. README MUST INCLUDE
+--------------------------------------------------------------------------------
+  - What the app does + screenshots
+  - Tech stack
+  - Setup steps (env vars, R2 bucket + CORS, how to run client and server)
+  - Architecture overview (layers diagram, upload flow, share-link flow)
+  - Key design decisions and why (direct-to-R2 presigned uploads with server-side
+    verification, presigned downloads, refresh rotation, expiry checked at
+    access time, 404 for non-owned files)
+  - Security measures implemented
+  - Known limitations and what I would improve with more time:
+      * abandoned uploads leave orphaned objects in R2 (DB record auto-expires
+        via TTL, object does not); fix with an R2 lifecycle rule or cleanup job
+      * magic-byte check only covers common types
+      * Redis-backed rate limiting, email verification, virus scanning,
+        multipart/resumable uploads for big files, tests
+
+
+--------------------------------------------------------------------------------
+12. HOW TO WORK WITH ME
+--------------------------------------------------------------------------------
+  - Go step by step following the build order above; wait for me to say "next"
+  - Give complete files (no "...rest of the code" placeholders)
+  - Follow the file naming + REST conventions in section 4 exactly
+  - Use strict TypeScript, no "any" unless unavoidable
+  - Keep comments short and useful
+  - If a requirement conflicts or something is ambiguous, ask me one short
+    question before proceeding
+  - Flag anything that adds unnecessary complexity and suggest the simpler option
+
+================================================================================
+END OF SPEC
+================================================================================
